@@ -46,9 +46,11 @@ var (
 )
 
 type Probe struct {
-	name      string
-	timeout   time.Duration
-	condition func(client.Client, time.Duration) wait.ConditionWithContextFunc
+	// requirements checks the running state only during selection, never after apply.
+	requirements func(gjson.Result) bool
+	name         string
+	timeout      time.Duration
+	condition    func(client.Client, time.Duration) wait.ConditionWithContextFunc
 }
 
 type Route struct {
@@ -63,6 +65,7 @@ const (
 	apiServerProbeTimeout     = 120 * time.Second
 	nodeReadinessProbeTimeout = 120 * time.Second
 	mainRoutingTableID        = 254
+	runningServersGJsonPath   = "dns-resolver.running.server"
 	ProbesTotalTimeout        = defaultGwRetrieveTimeout +
 		defaultDNSProbeTimeout +
 		defaultDNSProbeTimeout +
@@ -221,7 +224,6 @@ func dnsCondition(cli client.Client, timeout time.Duration) wait.ConditionWithCo
 }
 
 func runDNS(_ client.Client, timeout time.Duration) (bool, error) {
-	runningServersGJsonPath := "dns-resolver.running.server"
 	errs := []error{}
 
 	// Get the name servers at node since the ones at container may not be up to date
@@ -266,30 +268,49 @@ func runDNS(_ client.Client, timeout time.Duration) (bool, error) {
 	return false, nil
 }
 
+func pingRequirements(state gjson.Result) bool {
+	_, err := defaultGw(state)
+	return err == nil
+}
+
+func dnsRequirements(state gjson.Result) bool {
+	return len(state.Get(runningServersGJsonPath).Array()) > 0
+}
+
 // Select will return the external connectivity probes that are working (ping and dns) and
 // the internal connectivity probes
 func Select(ctx context.Context, cli client.Client) []Probe {
 	probes := []Probe{}
 	externalConnectivityProbes := []Probe{
 		{
-			name:      "ping",
-			timeout:   defaultGwProbeTimeout,
-			condition: pingCondition,
+			name:         "ping",
+			timeout:      defaultGwProbeTimeout,
+			condition:    pingCondition,
+			requirements: pingRequirements,
 		},
 		{
-			name:      "dns",
-			timeout:   defaultDNSProbeTimeout,
-			condition: dnsCondition,
+			name:         "dns",
+			timeout:      defaultDNSProbeTimeout,
+			condition:    dnsCondition,
+			requirements: dnsRequirements,
 		},
 	}
 
+	state, stateErr := currentStateAsGJson()
+	if stateErr != nil {
+		log.Error(stateErr, "Cannot check probe requirements; falling back to polling")
+	}
 	for _, p := range externalConnectivityProbes {
-		err := wait.PollUntilContextTimeout(ctx, time.Second, p.timeout, true /*immediate*/, p.condition(cli, p.timeout))
-		if err == nil {
-			probes = append(probes, p)
-		} else {
-			log.Info(fmt.Sprintf("WARNING not selecting %s probe", p.name))
+		if stateErr == nil && p.requirements != nil && !p.requirements(state) {
+			log.Info("Skipping probe: requirements not met", "probe", p.name)
+			continue
 		}
+		err := wait.PollUntilContextTimeout(ctx, time.Second, p.timeout, true /*immediate*/, p.condition(cli, p.timeout))
+		if err != nil {
+			log.Info("Not selecting probe", "probe", p.name, "reason", err.Error())
+			continue
+		}
+		probes = append(probes, p)
 	}
 
 	probes = append(probes,
