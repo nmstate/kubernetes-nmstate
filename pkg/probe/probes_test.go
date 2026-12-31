@@ -18,9 +18,64 @@ limitations under the License.
 package probe
 
 import (
+	"context"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 )
+
+func TestMissingNetworkConfiguration(t *testing.T) {
+	dir := t.TempDir()
+	const show = `#!/bin/sh
+printf '%s\n' '{"routes":{"running":[]},"dns-resolver":{"running":{"server":[]}}}'
+`
+	// The stub must be executable by the test user.
+	if err := os.WriteFile(filepath.Join(dir, "nmstatectl"), []byte(show), 0o700); err != nil { // #nosec G306
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+
+	// Bound selection so a regression fails without waiting for both probe timeouts.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	probes := Select(ctx, nil)
+	if ctx.Err() != nil {
+		t.Fatal("selection waited for missing network configuration")
+	}
+	if len(probes) != 2 || probes[0].name != "api-server" || probes[1].name != "node-readiness" {
+		t.Fatalf("expected only the internal probes, got %v", probes)
+	}
+}
+
+func TestProbeRequirements(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		state     string
+		ping, dns bool
+	}{
+		{name: "missing fields", state: "{}"},
+		{name: "static DNS only", state: "dns-resolver: {config: {server: [192.0.2.1]}}"},
+		{name: "running DNS only", state: "dns-resolver: {running: {server: [192.0.2.1]}}", dns: true},
+		{name: "default gateway only", state: `routes:
+  running:
+  - destination: 0.0.0.0/0
+    next-hop-address: 192.0.2.1
+    next-hop-interface: eth0
+    table-id: 254`, ping: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, err := yamlToGJson(tc.state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ping, dns := pingRequirements(state), dnsRequirements(state); ping != tc.ping || dns != tc.dns {
+				t.Fatalf("got ping=%t dns=%t, want ping=%t dns=%t", ping, dns, tc.ping, tc.dns)
+			}
+		})
+	}
+}
 
 // nolint: funlen
 func TestDefaultGatewayParsing(t *testing.T) {
