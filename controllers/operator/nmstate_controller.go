@@ -200,25 +200,56 @@ func (r *NMStateReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// On OpenShift, watch APIServer CR changes to detect TLS profile updates.
 	// This triggers a reconcile that updates the TLS ConfigMap and rolls
 	// webhook/metrics Deployments via a hash annotation.
+	//
+	// OpenShift detection is based on the presence of SCCs (see
+	// pkg/cluster.IsOpenShift), which clusters like MicroShift serve without
+	// serving any config.openshift.io resources. Registering the watch there
+	// would fail the informer's initial list/watch and crash the operator, so
+	// verify the kind is actually served first.
 	if r.IsOpenShift {
-		apiServerObj := &unstructured.Unstructured{}
-		apiServerObj.SetGroupVersionKind(schema.GroupVersionKind{
-			Group:   "config.openshift.io",
-			Version: "v1",
-			Kind:    "APIServer",
-		})
-		controllerBuilder = controllerBuilder.WatchesRawSource(source.Kind(
-			mgr.GetCache(),
-			apiServerObj,
-			handler.TypedEnqueueRequestsFromMapFunc(
-				func(ctx context.Context, obj *unstructured.Unstructured) []ctrl.Request {
-					return []ctrl.Request{{NamespacedName: types.NamespacedName{Name: "nmstate"}}}
-				},
-			),
-		))
+		available, err := apiserverAPIAvailable(r.APIClient.RESTMapper())
+		if err != nil {
+			return fmt.Errorf("failed determining APIServer API availability: %w", err)
+		}
+		if available {
+			apiServerObj := &unstructured.Unstructured{}
+			apiServerObj.SetGroupVersionKind(schema.GroupVersionKind{
+				Group:   "config.openshift.io",
+				Version: "v1",
+				Kind:    "APIServer",
+			})
+			controllerBuilder = controllerBuilder.WatchesRawSource(source.Kind(
+				mgr.GetCache(),
+				apiServerObj,
+				handler.TypedEnqueueRequestsFromMapFunc(
+					func(ctx context.Context, obj *unstructured.Unstructured) []ctrl.Request {
+						return []ctrl.Request{{NamespacedName: types.NamespacedName{Name: "nmstate"}}}
+					},
+				),
+			))
+		} else {
+			r.Log.Info("Skipping APIServer watch: the cluster does not serve config.openshift.io/v1 APIServer")
+		}
 	}
 
 	return controllerBuilder.Complete(r)
+}
+
+// apiserverAPIAvailable reports whether the cluster serves the
+// config.openshift.io/v1 APIServer resource. OpenShift detection (see
+// pkg/cluster.IsOpenShift) is based on the presence of SCCs, which clusters
+// like MicroShift serve without serving any config.openshift.io resources, so
+// code that reads or watches APIServer must verify the kind is actually
+// available first.
+func apiserverAPIAvailable(mapper meta.RESTMapper) (bool, error) {
+	apiserverGVR := schema.GroupVersion{Group: "config.openshift.io", Version: "v1"}.WithResource("apiservers")
+	if _, err := mapper.ResourcesFor(apiserverGVR); err != nil {
+		if meta.IsNoMatchError(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 // nmstateRequestsFromHandlerNamespace maps events on the handler namespace to
@@ -481,7 +512,15 @@ func (r *NMStateReconciler) resolveTLSProfile(ctx context.Context) (*operandTLSP
 	}
 	profile, err := nmstatetls.FetchAPIServerTLSProfile(ctx, r.APIClient)
 	if err != nil {
-		return nil, fmt.Errorf("failed fetching TLS profile for ConfigMap: %w", err)
+		// Clusters like MicroShift serve OpenShift SCCs but not the
+		// config.openshift.io API group, so the APIServer Get fails with a
+		// no-match error. Fall back to the runtime TLS defaults instead of
+		// failing every reconcile.
+		if !meta.IsNoMatchError(err) {
+			return nil, fmt.Errorf("failed fetching TLS profile for ConfigMap: %w", err)
+		}
+		r.Log.V(1).Info("The cluster does not serve config.openshift.io/v1 APIServer, using the runtime TLS defaults", "error", err)
+		profile = nmstatetls.TLSProfileSpec{}
 	}
 	_, unsupported, err := nmstatetls.NewTLSConfigFromProfile(profile)
 	if err != nil {
